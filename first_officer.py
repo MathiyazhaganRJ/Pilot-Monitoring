@@ -16,7 +16,9 @@ import glob
 import json
 import math
 import os
+import re
 import socket
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -996,22 +998,67 @@ pollLoop();
 
 
 def get_lan_ips():
-    ips = set()
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ips.add(s.getsockname()[0])
-        s.close()
-    except Exception:
-        pass
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip = info[4][0]
-            if not ip.startswith("127."):
-                ips.add(ip)
-    except Exception:
-        pass
-    return sorted(ips)
+    """Return useful (ip, label) pairs for Phone URL, filtering out WSL/VirtualBox/VPN adapters."""
+    bad_kw = (
+        "virtualbox", "host-only", "vmware", "hyper-v", "vethernet", "wsl",
+        "zerotier", "tailscale", "wireguard", "nordlynx", "tap-", "vpn",
+        "mcafee", "loopback", "bluetooth", "teredo", "km-test",
+    )
+    found = []
+    seen = set()
+
+    if os.name == "nt":
+        try:
+            out = subprocess.check_output(["ipconfig", "/all"], text=True, errors="ignore")
+            hdr, desc, ip = "", "", ""
+            disconnected = False
+
+            def flush():
+                if ip and not disconnected and not ip.startswith(("127.", "169.254.")) and ip != "192.168.56.1":
+                    txt = (hdr + " " + desc).lower()
+                    if not any(k in txt for k in bad_kw):
+                        if ip not in seen:
+                            seen.add(ip)
+                            if ip.startswith("192.168.137."):
+                                lbl = "PC Hotspot"
+                            elif "wireless" in hdr.lower() or "wi-fi" in hdr.lower():
+                                lbl = "Wi-Fi / Mobile Hotspot"
+                            else:
+                                lbl = "LAN"
+                            found.append((ip, lbl))
+
+            for raw_line in out.splitlines():
+                line = raw_line.rstrip()
+                if line and not line[0].isspace() and line.endswith(":"):
+                    flush()
+                    hdr, desc, ip, disconnected = line, "", "", False
+                    continue
+                low = line.lower()
+                if "media disconnected" in low:
+                    disconnected = True
+                elif "description" in low and ":" in line:
+                    desc = line.split(":", 1)[1].strip()
+                elif ("ipv4 address" in low or "ip address" in low) and ":" in line:
+                    m = re.search(r"(\d+\.\d+\.\d+\.\d+)", line.split(":", 1)[1])
+                    if m:
+                        ip = m.group(1)
+            flush()
+        except Exception:
+            pass
+
+    if not found:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            if ip and not ip.startswith(("127.", "169.254.")):
+                found.append((ip, "Primary LAN"))
+        except Exception:
+            pass
+
+    found.sort(key=lambda item: (0 if "Hotspot" in item[1] else 1, item[0]))
+    return found
 
 
 def parse_air_time_str(raw: str) -> float:
@@ -1343,8 +1390,8 @@ def main():
     srv = ThreadingHTTPServer(("0.0.0.0", args.http_port), Handler)
     print(f"[HTTP] First Officer (Pilot Monitoring) HUD running on port {args.http_port}:")
     print(f"       Local PC:  http://127.0.0.1:{args.http_port}")
-    for ip in get_lan_ips():
-        print(f"       Phone URL: http://{ip}:{args.http_port}")
+    for ip, lbl in get_lan_ips():
+        print(f"       Phone URL: http://{ip}:{args.http_port}  ({lbl})")
     print("Press Ctrl+C to stop.")
     try:
         srv.serve_forever()
