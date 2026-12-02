@@ -54,7 +54,7 @@ pio run -j 2 -t upload --upload-port COM7
 ```
 *(Replace `COM7` with your DevKit's `UART` COM port from Device Manager or `pio device list`.)*
 
-### Onboard RGB LED (`GPIO 48`) Status
+### Onboard RGB LED (`GPIO 48` / `GPIO 38`) Status
 | LED Color | Meaning |
 | --- | --- |
 | **Amber** | Booted / waiting for valid MAVLink telemetry |

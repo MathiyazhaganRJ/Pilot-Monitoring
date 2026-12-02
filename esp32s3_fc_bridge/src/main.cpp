@@ -523,10 +523,39 @@ static void sendRequestDataStream(uint8_t streamId, uint16_t rateHz) {
   fcSerial.write(pkt, sizeof(pkt));
 }
 
+static void writeWs2812(rmt_obj_t* rmt, uint8_t r, uint8_t g, uint8_t b) {
+  if (!rmt) return;
+  rmt_data_t data[24];
+  uint8_t color[3] = {g, r, b};  // WS2812 GRB byte order
+  int idx = 0;
+  for (int col = 0; col < 3; col++) {
+    for (int bit = 7; bit >= 0; bit--) {
+      bool hi = (color[col] & (1 << bit)) != 0;
+      data[idx].level0 = 1;
+      data[idx].duration0 = hi ? 8 : 4;
+      data[idx].level1 = 0;
+      data[idx].duration1 = hi ? 4 : 8;
+      idx++;
+    }
+  }
+  rmtWrite(rmt, data, 24);
+}
+
+// Drive both GPIO 48 (DevKitC-1 v1.0) and GPIO 38 (DevKitC-1 v1.1);
+// built-in neopixelWrite() caches a single static handle so calling it for two pins fails.
 static void setLed(uint8_t r, uint8_t g, uint8_t b) {
-#ifdef RGB_BUILTIN
-  neopixelWrite(RGB_BUILTIN, r, g, b);
-#endif
+  static rmt_obj_t* rmt48 = nullptr;
+  static rmt_obj_t* rmt38 = nullptr;
+  static bool inited = false;
+  if (!inited) {
+    inited = true;
+    rmt48 = rmtInit(48, RMT_TX_MODE, RMT_MEM_64);
+    if (rmt48) rmtSetTick(rmt48, 100);
+    rmt38 = rmtInit(38, RMT_TX_MODE, RMT_MEM_64);
+    if (rmt38) rmtSetTick(rmt38, 100);
+  }
+  writeWs2812(rmt48, r, g, b);
+  writeWs2812(rmt38, r, g, b);
 }
 
 static void startWifi() {
@@ -815,6 +844,7 @@ void setup() {
 
   setupHttp();
   startWifi();
+  setLed(40, 20, 0);
   rateWindowStartMs = millis();
 }
 
