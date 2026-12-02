@@ -49,6 +49,13 @@ STATE = {
     "wh_km_inst": 0.0,
     "mah_km_inst": 0.0,
     "trip_km": 0.0,
+    "lat": 0.0,
+    "lon": 0.0,
+    "home_lat": 0.0,
+    "home_lon": 0.0,
+    "gps_fix": 0,
+    "gps_sats": 0,
+    "hdop": 0.0,
     "air_time_s": 0.0,
     "armed_time_s": 0.0,
     "boot_time_s": 0.0,
@@ -249,6 +256,38 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   input[type="number"] { width: 74px; }
   input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
+
+  .gps-pill.fix-ok { border-color: var(--green); color: var(--green); }
+  .gps-pill.fix-2d { border-color: var(--yellow); color: var(--yellow); }
+  .gps-pill.fix-no { border-color: var(--red); color: var(--red); }
+
+  /* Full-Screen Messages View */
+  .map-btn {
+    background: var(--btn-bg); border: 1px solid var(--border); color: var(--fg);
+    padding: 4px 8px; border-radius: 6px; font-family: var(--mono); font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .map-btn.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+  #view-msgs {
+    display: none; flex-direction: column; flex: 1; min-height: calc(100vh - 88px);
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+  }
+  .msg-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 10px 12px; background: var(--hdr-bg); border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 11.5px; font-weight: 700;
+  }
+  .msg-list {
+    flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .msg-item {
+    display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: 8px;
+    background: var(--btn-bg); border: 1px solid var(--border); font-family: var(--mono); font-size: 12.5px;
+  }
+  .sev { padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 800; color: #fff; flex-shrink: 0; }
+  .sev-crit { background: var(--red); }
+  .sev-warn { background: var(--yellow); color: #111; }
+  .sev-info { background: var(--blue); }
+  .sev-dim  { background: var(--dim); }
 </style>
 </head>
 <body>
@@ -262,8 +301,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <button id="tab-single" class="tab-btn active" onclick="setView('single')">Single Dial</button>
     <button id="tab-all" class="tab-btn" onclick="setView('all')">All 4</button>
     <button id="tab-simple" class="tab-btn" onclick="setView('simple')">Pilot Numbers</button>
+    <button id="tab-msgs" class="tab-btn" onclick="setView('msgs')">Messages</button>
     <button id="themeBtn" class="tab-btn" onclick="toggleTheme()">Light Mode</button>
     <div class="pill"><span id="conn-dot" class="dot bad"></span><span id="conn-txt">NO LINK</span></div>
+    <div id="gps-pill" class="pill gps-pill fix-no">NO FIX · 0 SAT</div>
     <div id="mode-pill" class="pill" style="color:var(--cyan);">MODE: --</div>
     <div id="arm-pill" class="pill armed-pill">DISARMED</div>
   </div>
@@ -474,14 +515,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </section>
 
+  <!-- VIEW 3: FULL-SCREEN MESSAGES & GPS DIAGNOSTICS -->
+  <section id="view-msgs">
+    <div class="msg-head">
+      <div style="display:flex; flex-wrap:wrap; gap:12px;">
+        <span id="ml-gps">GPS: NO FIX (0 SAT) | HDOP --</span>
+        <span id="ml-pos">LAT -- | LON --</span>
+        <span id="ml-cnt">0 MESSAGES</span>
+      </div>
+      <div style="display:flex; gap:6px;">
+        <button class="map-btn" onclick="clearMsgs()">Clear Log</button>
+      </div>
+    </div>
+    <div id="msg-list" class="msg-list">
+      <div class="msg-item"><span class="sev sev-dim">WAIT</span><span>Waiting for ArduPilot STATUSTEXT messages...</span></div>
+    </div>
+  </section>
+
   <!-- LATEST STATUSTEXT -->
-  <div class="msg-bar">
+  <div id="msgBar" class="msg-bar">
     <span id="msg-txt">Waiting for MAVLink telemetry...</span>
     <span id="hdg-batt" style="color:var(--dim); font-size:11px;">--V | ---°</span>
   </div>
 
   <!-- VOICE & TRIP CONTROLS -->
-  <section class="controls">
+  <section id="controlsDock" class="controls">
     <div class="row">
       <button id="voiceBtn" class="primary" onclick="toggleVoice()">START VOICE</button>
       <button class="sec" onclick="testVoice()">Test Audio</button>
@@ -521,8 +579,63 @@ let lastStallBeepAt = 0;
 let lastStatusSeq = 0;
 let prevMode = null;
 let prevArmed = null;
-let viewMode = 'single'; // 'single' | 'all' | 'simple'
+let viewMode = 'single'; // 'single' | 'all' | 'simple' | 'msgs'
 let dialPage = 1;        // 1..4
+
+// GPS Status & Message Log State
+const msgHistory = [];
+let seenStatusSeq = 0;
+let msgPrevConn = null;
+let msgPrevMode = null;
+let msgPrevArmed = null;
+let msgPrevFix = null;
+
+function gpsFixLabel(fix) {
+  const names = {0:'NO GPS', 1:'NO FIX', 2:'2D FIX', 3:'3D FIX', 4:'DGPS', 5:'RTK FLT', 6:'RTK FIX'};
+  return names[fix] || ('FIX ' + fix);
+}
+
+function appendMsg(sevCode, text) {
+  const t = new Date().toTimeString().slice(0, 8);
+  const sevMap = ['EMERG','ALERT','CRIT','ERR','WARN','NOTICE','INFO','DEBUG'];
+  const lbl = sevMap[sevCode] || 'INFO';
+  const cls = sevCode <= 3 ? 'sev-crit' : (sevCode === 4 ? 'sev-warn' : (sevCode <= 6 ? 'sev-info' : 'sev-dim'));
+  msgHistory.unshift({t, lbl, cls, text});
+  if (msgHistory.length > 80) msgHistory.pop();
+  renderMsgList();
+}
+
+function renderMsgList() {
+  const el = document.getElementById('msg-list');
+  const cnt = document.getElementById('ml-cnt');
+  if (!el) return;
+  if (cnt) cnt.textContent = `${msgHistory.length} MESSAGE${msgHistory.length === 1 ? '' : 'S'}`;
+  if (!msgHistory.length) {
+    el.innerHTML = '<div class="msg-item"><span class="sev sev-dim">INFO</span><span>No STATUSTEXT messages yet.</span></div>';
+    return;
+  }
+  el.innerHTML = '';
+  for (const m of msgHistory) {
+    const row = document.createElement('div');
+    row.className = 'msg-item';
+    const b = document.createElement('span');
+    b.className = 'sev ' + m.cls;
+    b.textContent = m.lbl;
+    const tm = document.createElement('span');
+    tm.style.color = 'var(--dim)';
+    tm.textContent = m.t;
+    const tx = document.createElement('span');
+    tx.style.wordBreak = 'break-word';
+    tx.textContent = m.text;
+    row.append(b, tm, tx);
+    el.appendChild(row);
+  }
+}
+
+function clearMsgs() {
+  msgHistory.length = 0;
+  renderMsgList();
+}
 
 function applyTheme(isLight) {
   document.body.classList.toggle('light', isLight);
@@ -627,12 +740,18 @@ requestAnimationFrame(renderSmoothDials);
 
 function setView(v) {
   viewMode = v;
-  document.getElementById('tab-single').classList.toggle('active', v === 'single');
-  document.getElementById('tab-all').classList.toggle('active', v === 'all');
-  document.getElementById('tab-simple').classList.toggle('active', v === 'simple');
+  ['single','all','simple','msgs'].forEach((id) => {
+    const btn = document.getElementById('tab-' + id);
+    if (btn) btn.classList.toggle('active', v === id);
+  });
 
-  document.getElementById('view-lxnav').style.display = (v === 'simple') ? 'none' : 'flex';
+  const isDial = (v === 'single' || v === 'all');
+  const isFull = (v === 'msgs');
+  document.getElementById('view-lxnav').style.display  = isDial ? 'flex' : 'none';
   document.getElementById('view-simple').style.display = (v === 'simple') ? 'flex' : 'none';
+  document.getElementById('view-msgs').style.display   = isFull ? 'flex' : 'none';
+  document.getElementById('msgBar').style.display      = isFull ? 'none' : 'flex';
+  document.getElementById('controlsDock').style.display = isFull ? 'none' : 'flex';
 
   for (let i = 1; i <= 4; i++) {
     const el = document.getElementById('dial-' + i);
@@ -745,6 +864,43 @@ async function poll() {
     const armPill = document.getElementById('arm-pill');
     armPill.textContent = d.armed ? 'ARMED' : 'DISARMED';
     armPill.classList.toggle('armed', !!d.armed);
+
+    // GPS Fix & Satellites pill + Messages header diagnostics
+    const fix = d.gps_fix || 0, sats = d.gps_sats || 0;
+    const fixTxt = `${gpsFixLabel(fix)} · ${sats} SAT`;
+    const gpsPill = document.getElementById('gps-pill');
+    gpsPill.textContent = fixTxt;
+    gpsPill.className = 'pill gps-pill ' + (fix >= 3 ? 'fix-ok' : (fix === 2 ? 'fix-2d' : 'fix-no'));
+
+    const hasPos = d.lat && d.lon && (Math.abs(d.lat) > 0.01 || Math.abs(d.lon) > 0.01);
+    const hdopTxt = (d.hdop > 0 && d.hdop < 99) ? d.hdop.toFixed(1) : '--';
+    document.getElementById('ml-gps').textContent = `GPS: ${fixTxt} | HDOP ${hdopTxt}`;
+    document.getElementById('ml-pos').textContent = hasPos ? `LAT ${d.lat.toFixed(6)} | LON ${d.lon.toFixed(6)}` : 'LAT -- | LON --';
+
+    // Capture incoming STATUSTEXT + live Link/GPS/Mode/Arm events into full-screen message history
+    if (d.status_seq > seenStatusSeq && d.statustext) {
+      seenStatusSeq = d.status_seq;
+      appendMsg(d.status_sev ?? 6, d.statustext);
+    }
+    if (msgPrevConn === null || d.connected !== msgPrevConn) {
+      msgPrevConn = !!d.connected;
+      if (d.connected) appendMsg(6, `Telemetry active (${d.mode || 'LINK OK'})`);
+      else appendMsg(4, 'MAVLink telemetry disconnected');
+    }
+    if (d.connected) {
+      if (msgPrevMode !== null && d.mode && d.mode !== msgPrevMode) {
+        appendMsg(6, `Flight mode -> ${d.mode}`);
+      }
+      if (d.mode && d.mode !== 'UNKNOWN') msgPrevMode = d.mode;
+      if (msgPrevArmed !== null && d.armed !== msgPrevArmed) {
+        appendMsg(d.armed ? 4 : 6, d.armed ? 'Vehicle ARMED' : 'Vehicle DISARMED');
+      }
+      msgPrevArmed = !!d.armed;
+      if (msgPrevFix === null || (fix >= 3 && msgPrevFix < 3) || (fix < 3 && msgPrevFix >= 3)) {
+        if (msgPrevFix !== null || fix > 0) appendMsg(fix >= 3 ? 6 : 4, `GPS: ${fixTxt}`);
+      }
+      msgPrevFix = fix;
+    }
 
     // Smooth animation targets
     anim.pitchTarget = d.pitch_deg;
@@ -1269,10 +1425,31 @@ def mavlink_loop(listen_str: str):
                 if getattr(msg, "takeoff_time_utc", 0) > 0:
                     INTERNAL["takeoff_time_us"] = int(msg.takeoff_time_utc)
                     _sync_takeoff_elapsed_locked()
+            elif mtype == "GPS_RAW_INT":
+                STATE["gps_fix"] = int(getattr(msg, "fix_type", 0))
+                sats = int(getattr(msg, "satellites_visible", 0))
+                STATE["gps_sats"] = 0 if sats == 255 else sats
+                eph = int(getattr(msg, "eph", 65535))
+                if eph != 65535:
+                    STATE["hdop"] = float(eph) / 100.0
+                lat, lon = msg.lat / 1e7, msg.lon / 1e7
+                if STATE["gps_fix"] >= 2 and (abs(lat) > 0.01 or abs(lon) > 0.01):
+                    if STATE["lat"] == 0.0 and STATE["lon"] == 0.0:
+                        STATE["lat"], STATE["lon"] = lat, lon
+                    if STATE["home_lat"] == 0.0 and STATE["home_lon"] == 0.0 and STATE["gps_fix"] >= 3:
+                        STATE["home_lat"], STATE["home_lon"] = lat, lon
+            elif mtype == "HOME_POSITION":
+                hlat, hlon = msg.latitude / 1e7, msg.longitude / 1e7
+                if abs(hlat) > 0.01 or abs(hlon) > 0.01:
+                    STATE["home_lat"], STATE["home_lon"] = hlat, hlon
             elif mtype == "GLOBAL_POSITION_INT":
                 STATE["alt_rel"] = float(msg.relative_alt) / 1000.0
                 lat, lon = msg.lat / 1e7, msg.lon / 1e7
                 if abs(lat) > 0.01 or abs(lon) > 0.01:
+                    STATE["lat"] = lat
+                    STATE["lon"] = lon
+                    if STATE["home_lat"] == 0.0 and STATE["home_lon"] == 0.0:
+                        STATE["home_lat"], STATE["home_lon"] = lat, lon
                     if INTERNAL["last_gps_pos"] is not None and STATE["armed"] and (
                         STATE["groundspeed"] > 1.5 or STATE["airspeed"] > 4.0
                     ):
